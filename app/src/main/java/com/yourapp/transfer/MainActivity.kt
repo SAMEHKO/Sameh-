@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
@@ -28,6 +29,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -39,9 +41,13 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 sealed class RowItem {
     abstract val id: String
@@ -74,7 +80,7 @@ class MainActivity : ComponentActivity() {
     private fun sendEmail(file: File) {
         val uri = FileProvider.getUriForFile(this, "$packageName.provider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
+            type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             putExtra(Intent.EXTRA_SUBJECT, "ورقة تحويل بين الفروع")
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -93,6 +99,7 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
     var showManualDialog by remember { mutableStateOf(false) }
     var showSeparatorDialog by remember { mutableStateOf(false) }
     var editItem by remember { mutableStateOf<RowItem.Item?>(null) }
+    var torchEnabled by remember { mutableStateOf(false) }
 
     var qtyInput by remember { mutableStateOf("") }
     var nameInput by remember { mutableStateOf("") }
@@ -123,6 +130,8 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(12.dp)
     ) {
         Text(
@@ -135,18 +144,30 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(220.dp)
+                .height(210.dp)
+                .clipToBounds()
                 .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
             if (hasCameraPermission) {
                 BarcodeCameraPreview(
                     isScanningEnabled = !isDialogOpen,
+                    torchEnabled = torchEnabled,
                     onBarcodeDetected = { code ->
                         scannedBarcode = code
                         showQtyDialog = true
                     }
                 )
+                SmallFloatingActionButton(
+                    onClick = { torchEnabled = !torchEnabled },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp),
+                    containerColor = if (torchEnabled) Color(0xFFFFD54F) else Color(0xAA000000),
+                    contentColor = if (torchEnabled) Color.Black else Color.White
+                ) {
+                    Text(if (torchEnabled) "🔦" else "💡")
+                }
             } else {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("مطلوب صلاحية الكاميرا لمسح الباركود", color = Color.White)
@@ -158,7 +179,7 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         Button(
             onClick = { showManualDialog = true },
@@ -460,14 +481,19 @@ fun TransferApp(onSendEmail: (File) -> Unit) {
 @Composable
 fun BarcodeCameraPreview(
     isScanningEnabled: Boolean,
+    torchEnabled: Boolean,
     onBarcodeDetected: (String) -> Unit
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentOnDetected by rememberUpdatedState(onBarcodeDetected)
     val scanningEnabledState by rememberUpdatedState(isScanningEnabled)
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val barcodeScanner = remember { BarcodeScanning.getClient() }
+    var cameraControlRef by remember { mutableStateOf<Camera?>(null) }
+
+    LaunchedEffect(torchEnabled, cameraControlRef) {
+        cameraControlRef?.cameraControl?.enableTorch(torchEnabled)
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -479,7 +505,9 @@ fun BarcodeCameraPreview(
     AndroidView(
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
-            val previewView = PreviewView(ctx)
+            val previewView = PreviewView(ctx).apply {
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            }
             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
 
             cameraProviderFuture.addListener({
@@ -519,7 +547,7 @@ fun BarcodeCameraPreview(
 
                 try {
                     cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
+                    cameraControlRef = cameraProvider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
@@ -534,27 +562,101 @@ fun BarcodeCameraPreview(
     )
 }
 
-private fun escapeCsv(value: String): String {
-    val escaped = value.replace("\"", "\"\"")
-    return "\"$escaped\""
+private fun escapeXml(value: String): String {
+    return value
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+}
+
+private fun inlineStrCell(ref: String, value: String): String {
+    return """<c r="$ref" t="inlineStr"><is><t>${escapeXml(value)}</t></is></c>"""
+}
+
+private fun numberCell(ref: String, value: Int): String {
+    return """<c r="$ref" t="n"><v>$value</v></c>"""
 }
 
 fun exportToExcel(context: Context, rows: List<RowItem>): File {
-    val csv = StringBuilder()
-    // UTF-8 BOM so Microsoft Excel displays Arabic text properly
-    csv.append('\uFEFF')
-    csv.append("باركود الصنف,اسم الصنف,الكمية\n")
-    rows.forEach { row ->
+    val sheetRows = StringBuilder()
+
+    // Header row (Row 1)
+    sheetRows.append("""<row r="1">""")
+    sheetRows.append(inlineStrCell("A1", "باركود الصنف"))
+    sheetRows.append(inlineStrCell("B1", "اسم الصنف"))
+    sheetRows.append(inlineStrCell("C1", "الكمية"))
+    sheetRows.append("</row>")
+
+    rows.forEachIndexed { index, row ->
+        val r = index + 2
+        sheetRows.append("""<row r="$r">""")
         when (row) {
             is RowItem.Item -> {
-                csv.append("${escapeCsv(row.barcode)},${escapeCsv(row.name)},${row.qty}\n")
+                sheetRows.append(inlineStrCell("A$r", row.barcode))
+                sheetRows.append(inlineStrCell("B$r", row.name))
+                sheetRows.append(numberCell("C$r", row.qty))
             }
             is RowItem.Separator -> {
-                csv.append(",${escapeCsv("--- ${row.branchName} ---")},\n")
+                sheetRows.append(inlineStrCell("A$r", ""))
+                sheetRows.append(inlineStrCell("B$r", "--- ${row.branchName} ---"))
+                sheetRows.append(inlineStrCell("C$r", ""))
             }
         }
+        sheetRows.append("</row>")
     }
-    val file = File(context.cacheDir, "transfer.csv")
-    file.writeText(csv.toString(), Charsets.UTF_8)
+
+    val sheetXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView rightToLeft="1" workbookViewId="0"/>
+  </sheetViews>
+  <cols>
+    <col min="1" max="1" width="22" customWidth="1"/>
+    <col min="2" max="2" width="28" customWidth="1"/>
+    <col min="3" max="3" width="12" customWidth="1"/>
+  </cols>
+  <sheetData>$sheetRows</sheetData>
+</worksheet>"""
+
+    val contentTypesXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"""
+
+    val relsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"""
+
+    val workbookRelsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"""
+
+    val workbookXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="ورقة التحويل" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"""
+
+    val file = File(context.cacheDir, "transfer.xlsx")
+    ZipOutputStream(BufferedOutputStream(FileOutputStream(file))).use { zip ->
+        fun putEntry(name: String, content: String) {
+            zip.putNextEntry(ZipEntry(name))
+            zip.write(content.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        putEntry("[Content_Types].xml", contentTypesXml)
+        putEntry("_rels/.rels", relsXml)
+        putEntry("xl/_rels/workbook.xml.rels", workbookRelsXml)
+        putEntry("xl/workbook.xml", workbookXml)
+        putEntry("xl/worksheets/sheet1.xml", sheetXml)
+    }
     return file
 }
